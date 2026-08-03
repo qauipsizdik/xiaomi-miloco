@@ -445,8 +445,13 @@ class MipsLocalClient:
                 return result_obj["result"][0]
             if "error" in result_obj:
                 return result_obj["error"]
+        # __request_async 自产的码(如 -10040 应答非合法 JSON)原样上抛,不要在这里
+        # 重新贴成 -10004:那会把"网关已回包"的事实抹掉,让上层误判成"肯定没执行"
+        # 而重发云端。落到最后一行的是"回了包但结构不认识",同样是结果未知。
+        if isinstance(result_obj, dict) and "code" in result_obj:
+            return result_obj
         return {
-            "code": MIoTErrorCode.CODE_INTERNAL_ERROR.value,
+            "code": MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value,
             "message": "Invalid result",
         }
 
@@ -468,7 +473,15 @@ class MipsLocalClient:
             return {"value": result_obj.get("value"), "code": result_obj.get("code", 0)}
         if isinstance(result_obj, dict) and "error" in result_obj:
             return result_obj["error"]
-        return {"code": MIoTErrorCode.CODE_INTERNAL_ERROR.value, "message": "Invalid result"}
+        # __request_async 自产的码(如 -10040 应答非合法 JSON)原样上抛,不要在这里
+        # 重新贴成 -10004:那会把"网关已回包"的事实抹掉,让上层误判成"肯定没执行"
+        # 而重发云端。落到最后一行的是"回了包但结构不认识",同样是结果未知。
+        if isinstance(result_obj, dict) and "code" in result_obj:
+            return result_obj
+        return {
+            "code": MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value,
+            "message": "Invalid result",
+        }
 
     async def action_async(
         self,
@@ -495,8 +508,13 @@ class MipsLocalClient:
                 return result_obj["result"]
             if "error" in result_obj:
                 return result_obj["error"]
+        # __request_async 自产的码(如 -10040 应答非合法 JSON)原样上抛,不要在这里
+        # 重新贴成 -10004:那会把"网关已回包"的事实抹掉,让上层误判成"肯定没执行"
+        # 而重发云端。落到最后一行的是"回了包但结构不认识",同样是结果未知。
+        if isinstance(result_obj, dict) and "code" in result_obj:
+            return result_obj
         return {
-            "code": MIoTErrorCode.CODE_INTERNAL_ERROR.value,
+            "code": MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value,
             "message": "Invalid result",
         }
 

@@ -306,3 +306,56 @@ async def test_deinit_fails_inflight_request():
             await task
     finally:
         ml.MIPS_LOCAL_RPC_TIMEOUT = orig
+
+
+@pytest.mark.asyncio
+async def test_unrecognised_reply_shape_returns_result_unknown():
+    """网关回了包但结构不认识 → -10041(结果未知),**不是** -10004。
+
+    走真实回包路径而非 fake 网关:上层 client.py 靠这个码决定"不重发云端",
+    如果这里退回 -10004,双发防护就失效了(-10004 语义是"两个通道都没结果")。
+    """
+    client, holder = _make()
+    fake = await _connect(client, holder)
+    try:
+        task = asyncio.create_task(client.set_prop_async(_DID, 2, 4, True))
+        # 既没有 result 也没有 error,且不带 code
+        await _reply(client, fake, {"unexpected": "shape"})
+        r = await task
+        assert r["code"] == MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value
+    finally:
+        await client.deinit_async()
+
+
+@pytest.mark.asyncio
+async def test_reply_carrying_code_is_passed_through():
+    """回包自带 code 时原样上抛,不被重新贴成 -10004/-10041。
+
+    这是 -10040(应答非合法 JSON,由 __request_async 自产)能真正到达 client.py
+    路由表的前提 —— 此前它在这里被覆写,导致路由表里那条分支永不命中。
+    """
+    client, holder = _make()
+    fake = await _connect(client, holder)
+    try:
+        task = asyncio.create_task(client.set_prop_async(_DID, 2, 4, True))
+        await _reply(
+            client, fake,
+            {"code": MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value, "message": "x"},
+        )
+        r = await task
+        assert r["code"] == MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value
+    finally:
+        await client.deinit_async()
+
+
+@pytest.mark.asyncio
+async def test_action_unrecognised_reply_shape_returns_result_unknown():
+    client, holder = _make()
+    fake = await _connect(client, holder)
+    try:
+        task = asyncio.create_task(client.action_async(_DID, 2, 1, []))
+        await _reply(client, fake, {"unexpected": "shape"})
+        r = await task
+        assert r["code"] == MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value
+    finally:
+        await client.deinit_async()

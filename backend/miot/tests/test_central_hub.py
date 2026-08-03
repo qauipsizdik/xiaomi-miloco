@@ -169,6 +169,96 @@ async def test_cooldown_window_and_self_heal(monkeypatch):
     assert "d" not in m._local_cooldown
 
 
+def _dev(m, did, group_id="g"):
+    m._dev_table[did] = {
+        "group_id": group_id, "online": True,
+        "specv2_access": True, "push_available": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_single_flaky_device_does_not_cool_whole_gateway(monkeypatch):
+    """一台设备反复超时只冷却它自己——否则一个抽风的插座会把整个家降级到云端。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make()
+    _dev(m, "d1")
+    _dev(m, "d2")
+
+    m.note_local_failure("d1")
+    m.note_local_failure("d1")  # 同一 did 再超时,不该累计成网关证据
+    assert m.in_local_cooldown("d1") is True
+    assert m.in_local_cooldown("d2") is False  # 同网关的其它设备仍走本地
+    assert "g" not in m._gw_cooldown
+
+
+@pytest.mark.asyncio
+async def test_distinct_dids_timing_out_cools_whole_gateway(monkeypatch):
+    """阈值个不同 did 超时 → 判定网关整体卡死,其后同网关所有设备直接走云端。
+
+    回归"批量控制逐个各付一次 5s 超时"(10 设备 ≈ 50s 全失败,比纯云端更差)。
+    """
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make()
+    for did in ("d1", "d2", "d3"):
+        _dev(m, did)
+
+    m.note_local_failure("d1")
+    assert "g" not in m._gw_cooldown  # 一个还不够
+    m.note_local_failure("d2")  # 达到 _GW_TIMEOUT_THRESHOLD
+    assert "g" in m._gw_cooldown
+    # 从未超时过的 d3 也直接走云端——不必再自己撞一次 5s
+    assert m.in_local_cooldown("d3") is True
+
+    # 窗口过后自愈
+    fake_now["t"] += ch_mod._GW_COOLDOWN_SEC + 1
+    assert m.in_local_cooldown("d3") is False
+    assert "g" not in m._gw_cooldown
+
+
+@pytest.mark.asyncio
+async def test_gateway_cooldown_is_per_gateway(monkeypatch):
+    """一台网关卡死不影响另一台网关后面的设备。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make()
+    _dev(m, "a1", "gw1")
+    _dev(m, "a2", "gw1")
+    _dev(m, "b1", "gw2")
+
+    m.note_local_failure("a1")
+    m.note_local_failure("a2")
+    assert "gw1" in m._gw_cooldown
+    assert m.in_local_cooldown("b1") is False  # gw2 不受影响
+
+
+@pytest.mark.asyncio
+async def test_stale_timeout_evidence_expires(monkeypatch):
+    """跨越窗口的两次超时不该凑成网关降级——证据要按时效淘汰。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make()
+    _dev(m, "d1")
+    _dev(m, "d2")
+
+    m.note_local_failure("d1")
+    fake_now["t"] += ch_mod._GW_TIMEOUT_WINDOW_SEC + 1  # d1 的证据过期
+    m.note_local_failure("d2")
+    assert "g" not in m._gw_cooldown
+
+
+@pytest.mark.asyncio
+async def test_unknown_did_does_not_crash_cooldown(monkeypatch):
+    """不在设备表里的 did(尚未同步/已移除)只走设备级,不应抛异常。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make()
+    m.note_local_failure("ghost")  # 无 group_id
+    assert m.in_local_cooldown("ghost") is True
+    assert m._gw_cooldown == {}
+
+
 # --------------------------------------------------- device-table reconcile
 
 
@@ -362,6 +452,9 @@ async def test_reconnect_sweep_targets_unconnected(monkeypatch):
     m = _make()
     m._static_gateways = [("10.0.0.9", 8883)]
     m._owned_group_ids = {"gidA", "gidB"}
+    # 白名单已成功拉取过 —— 否则 sweep 会先走兜底刷新把它重算成空集
+    # (那条路径由 test_sweep_retries_failed_owned_refresh 覆盖)。
+    m._owned_refresh_ok = True
     m._clients["gidA"] = _FakeLocalClient("gidA", connected=True)  # already up
 
     class FakeMdns:
@@ -467,3 +560,88 @@ async def test_refresh_scope_noop_when_disabled(monkeypatch):
     monkeypatch.setattr(m, "init_async", lambda: called.append("i"))
     await m.refresh_scope_async()
     assert called == []  # disabled → no-op
+
+
+# ------------------------------- 启动期云端不可达 → 白名单必须能自愈
+
+
+class _FlakyHttp(_FakeHttp):
+    """前 N 次 get_homes_async 抛异常，之后正常返回（模拟开机自启早于网络就绪）。"""
+
+    def __init__(self, homes, fail_times):
+        super().__init__(homes)
+        self._fail_left = fail_times
+
+    async def get_homes_async(self):
+        self.get_homes_calls += 1
+        if self._fail_left > 0:
+            self._fail_left -= 1
+            raise RuntimeError("cloud unreachable")
+        return self._homes
+
+
+@pytest.mark.asyncio
+async def test_failed_owned_refresh_does_not_stamp_throttle(monkeypatch):
+    """拉取失败不能盖成功时间戳,否则 60s 节流窗会吃掉唯一一次 mDNS ADDED 回调。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    m = _make(http=_FlakyHttp({}, fail_times=1))
+
+    await m._CentralHubManager__refresh_owned_group_ids()
+
+    assert m._owned_refresh_ok is False
+    assert m._owned_refreshed_at == 0.0  # 未被盖成"刚刷过"
+    assert m._owned_retry_at == 1000.0 + ch_mod._OWNED_REFRESH_RETRY_INTERVAL_SEC
+
+
+@pytest.mark.asyncio
+async def test_sweep_retries_failed_owned_refresh(monkeypatch):
+    """回归"启动期云端不可达 → 本地控制永久降级":重连 sweep 必须能补刷白名单。
+
+    mDNS 按内容去重,IP/端口稳定的网关一个进程只触发一次 ADDED;那唯一一次回调若
+    撞上空白名单就再无第二次机会,所以自愈只能靠 sweep。
+    """
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    http = _FlakyHttp({"h1": _home("h1", "gidA")}, fail_times=1)
+    m = _make(http=http)
+    m._mdns = None  # 只验白名单刷新这一段
+
+    # 启动那次失败 → 白名单空
+    await m._CentralHubManager__refresh_owned_group_ids()
+    assert m._owned_group_ids == set()
+    assert m._owned_refresh_ok is False
+
+    # 退避未到 → sweep 不重试
+    await m._CentralHubManager__ensure_desired_connections()
+    assert http.get_homes_calls == 1
+
+    # 退避到点 → sweep 补刷成功,白名单填上,本地控制恢复
+    fake_now["t"] += ch_mod._OWNED_REFRESH_RETRY_INTERVAL_SEC
+    await m._CentralHubManager__ensure_desired_connections()
+    assert http.get_homes_calls == 2
+    assert m._owned_group_ids == {"gidA"}
+    assert m._owned_refresh_ok is True
+
+    # 成功后不再反复拉云端
+    await m._CentralHubManager__ensure_desired_connections()
+    assert http.get_homes_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_successful_empty_refresh_is_not_retried(monkeypatch):
+    """"成功但结果为空"(用户确实没启用家庭)不是失败,不该被 sweep 反复重拉。"""
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(ch_mod.time, "monotonic", lambda: fake_now["t"])
+    http = _FakeHttp({})  # 成功返回空
+    m = _make(http=http)
+    m._mdns = None
+
+    await m._CentralHubManager__refresh_owned_group_ids()
+    assert m._owned_group_ids == set()
+    assert m._owned_refresh_ok is True  # 成功
+    assert m._owned_refreshed_at == 1000.0  # 盖了节流戳
+
+    fake_now["t"] += ch_mod._OWNED_REFRESH_RETRY_INTERVAL_SEC + 1
+    await m._CentralHubManager__ensure_desired_connections()
+    assert http.get_homes_calls == 1  # 没有额外拉取

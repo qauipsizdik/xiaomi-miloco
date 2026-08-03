@@ -278,6 +278,12 @@ class MiotProxy:
 
         Port defaults to 8883 (the central hub mTLS MQTT port). Malformed
         entries are skipped with a warning.
+
+        Port range is validated here as well as in the CLI
+        (``miloco_cli.config._validate_gateway``): the CLI only guards values
+        written through ``config set``, and a hand-edited ``config.json`` with
+        ``:0`` / ``:99999`` would otherwise reach the socket layer and fail with
+        an error that says nothing about the config being wrong.
         """
         out: list[tuple[str, int]] = []
         for item in raw or []:
@@ -292,6 +298,13 @@ class MiotProxy:
                 p = int(port) if port.strip() else 8883
             except ValueError:
                 logger.warning("invalid central_hub_gateways entry %r, skip", item)
+                continue
+            if not 1 <= p <= 65535:
+                # 与非整数端口同样处理(skip + warning),保持这个方法"脏项不致命"的契约。
+                logger.warning(
+                    "central_hub_gateways entry %r port out of range (1-65535), skip",
+                    item,
+                )
                 continue
             out.append((host, p))
         return out

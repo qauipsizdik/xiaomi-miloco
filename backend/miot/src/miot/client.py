@@ -70,11 +70,26 @@ _LOCAL_TIMEOUT_CODE = MIoTErrorCode.CODE_TIMEOUT.value  # -10006
 # Local failures where the request definitely did NOT execute on the device
 # (gateway could not process / rejected before dispatch). Safe to retry on
 # cloud, and cheap (no timeout wait) so they do NOT arm the cooldown.
-_LOCAL_FALLBACK_CODES = frozenset(
+# 本地通道上「请求明确没落到设备上」的**码**集合 —— 目前是空的,这是事实而非遗漏。
+# 历史上这里列过 -10040 / -10001,但两者在本地路径都到不了这里:-10040 由
+# mips_local 的 __request_async 产生(应答非合法 JSON),而 -10001 本地根本没有产出点。
+# 更要紧的是,-10040 的前提也是**网关已回包**,按本模块第一原则它属于"结果未知"
+# (见 _LOCAL_AMBIGUOUS_CODES)而不是"肯定没执行",所以即便它能到这里也不该放进来。
+# 于是本地判定"肯定没执行"只剩两种真实形态:调用抛异常、以及回包里连 code 都没有。
+# 保留这个空集合(而不是删掉判断)是为了给后来人一个明确的落点与理由:往里加码前
+# 先确认"该码产生时请求是否可能已经执行过"。
+_LOCAL_FALLBACK_CODES: frozenset[int] = frozenset()
+# 「网关已回包,但指令是否已在设备上执行未知」——与超时同侧处理(写/动作不重发云端),
+# 因为重发会让非幂等指令执行两次(开关无害,但"窗帘 +10%"/"音量 +1"这类累加动作用户
+# 会看到走了两步)。两个成员都以"请求已经到过网关"为前提:
+#   -10041 回包了但结构不认识(mips_local 三个方法的收尾)
+#   -10040 回包了但不是合法 JSON(__request_async 自产,现已原样上抛不再被覆写)
+# 与 -10006 的差别只在冷却:超时白等了 5s,值得冷却避免整批反复付;这两个是快速返回,
+# 冷却只会白白把设备赶去云端,所以不武装冷却。
+_LOCAL_AMBIGUOUS_CODES = frozenset(
     {
-        MIoTErrorCode.CODE_INTERNAL_ERROR.value,  # -10004
+        MIoTErrorCode.CODE_MIPS_RESULT_UNKNOWN.value,  # -10041
         MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value,  # -10040
-        MIoTErrorCode.CODE_UNAVAILABLE.value,  # -10001
     }
 )
 # Local success codes (shared by set/get/action routing; named *OK* not *SET*
@@ -336,20 +351,37 @@ class MIoTClient:
     #       * timeout → the set/action may have run; return the error WITHOUT a
     #         cloud retry (avoid double-execution) and arm the cooldown. A get is
     #         idempotent, so it still falls back to cloud (cooldown still armed).
-    #       * other local failure (transport error / non-timeout error code) →
-    #         the request clearly did not run; retry on cloud, no cooldown.
+    #       * gateway replied but the reply is unusable (-10041 unrecognised
+    #         shape / -10040 not valid JSON) → the request DID reach the gateway,
+    #         so the result is unknown: same no-cloud-retry treatment as timeout
+    #         for set/action, but no cooldown (fast return, nothing to save). A
+    #         get still falls back to cloud (idempotent).
+    #       * exception, or a reply carrying no code at all → the request clearly
+    #         did not run; retry on cloud, no cooldown.
     #       * success / device-level rejection → returned as-is (no cloud).
     # Result shape matches the cloud API so callers are transport-agnostic.
 
     async def set_props_async(
         self, params: list[MIoTSetPropertyParam]
     ) -> list:
-        """Set device properties. Local-controllable dids go local. On local
-        **timeout** the item is returned as an error and the did is cooled down
-        (no cloud retry — the set may have been delivered, avoid double-send);
-        on any **other** local failure (exception / non-timeout error code) the
-        item retries on cloud (it clearly did not execute), without cooldown.
-        Not locally-controllable dids go cloud."""
+        """Set device properties. Local-controllable dids go local; local
+        failures split by **whether the request could already have executed**:
+
+        - **timeout** (``-10006``) — result unknown → no cloud retry (avoid
+          double-send), and the did's cooldown is armed (a timeout costs 5s,
+          worth skipping next time);
+        - **gateway replied but unusable** (``-10041`` unrecognised shape,
+          ``-10040`` not valid JSON) — also result unknown → no cloud retry;
+          no cooldown, these are fast returns with no timeout cost to save;
+        - **exception, or a reply carrying no code at all** — the request
+          clearly did not execute → retry on cloud, without cooldown;
+        - success / device-level rejection → returned as-is.
+
+        Not locally-controllable dids (or dids in cooldown) go cloud.
+
+        Do not widen the "retry on cloud" side without first establishing that
+        the code in question cannot be produced *after* the gateway received the
+        request — that is exactly how a double-send gets reintroduced."""
         ch = self._central_hub
         if not ch or not ch.enabled:
             return await self._http_client.set_props_async(params)
@@ -375,6 +407,18 @@ class MIoTClient:
                 # timeout — may have been delivered → no cloud retry, cool down
                 _LOGGER.info("local set_prop timeout did=%s (no cloud fallback)", p.did)
                 ch.note_local_failure(p.did)
+                results[i] = {
+                    "did": p.did, "siid": p.siid, "piid": p.piid,
+                    "code": code,
+                }
+                continue
+            if code in _LOCAL_AMBIGUOUS_CODES:
+                # 网关已回包但结构不认识 → 可能已执行 → 写属性绝不云端重发。
+                # 不冷却:这是快速返回,没有超时代价可省。
+                _LOGGER.warning(
+                    "local set_prop ambiguous did=%s code=%s (no cloud fallback)",
+                    p.did, code,
+                )
                 results[i] = {
                     "did": p.did, "siid": p.siid, "piid": p.piid,
                     "code": code,
@@ -409,18 +453,47 @@ class MIoTClient:
                 )
                 self._fill_cloud_error(params, cloud_idx, results)
                 return results
-            for j, i in enumerate(cloud_idx):
-                results[i] = (
-                    cloud_res[j]
-                    if j < len(cloud_res)
-                    else {
-                        "did": params[i].did,
-                        "siid": params[i].siid,
-                        "piid": params[i].piid,
-                        "code": MIoTErrorCode.CODE_INTERNAL_ERROR.value,
-                    }
-                )
+            self._backfill_cloud_results(params, cloud_idx, cloud_res, results)
         return results
+
+    @staticmethod
+    def _backfill_cloud_results(
+        params: list, cloud_idx: list[int], cloud_res: list, results: list
+    ) -> None:
+        """Match cloud results back to their original slots by (did, siid, piid).
+
+        Positional backfill (``cloud_res[j]`` for the j-th cloud-routed item)
+        assumes the cloud returns results in request order — an assumption the
+        ``/app/v2/miotspec/prop/{set,get}`` contract does not actually make. If
+        the cloud ever reorders (e.g. aggregating per device) or omits an entry,
+        positional matching silently mis-attributes results: the caller builds
+        its ``iid`` from ``siid``/``piid`` of the *slot*, so a mismatch reports
+        one device's failure under another device's identity — in the action
+        ledger the agent then tells the user the wrong thing about the wrong
+        device. Each cloud entry carries its own did/siid/piid, so key on those.
+
+        Unmatched slots get an internal-error result rather than staying empty.
+        """
+        by_key: dict[tuple, dict] = {}
+        for item in cloud_res or []:
+            if isinstance(item, dict):
+                key = (item.get("did"), item.get("siid"), item.get("piid"))
+                # setdefault: on duplicate keys keep the first, so a repeated
+                # entry cannot consume the slot of a later distinct one.
+                by_key.setdefault(key, item)
+        for i in cloud_idx:
+            p = params[i]
+            hit = by_key.pop((p.did, p.siid, p.piid), None)
+            results[i] = (
+                hit
+                if hit is not None
+                else {
+                    "did": p.did,
+                    "siid": p.siid,
+                    "piid": p.piid,
+                    "code": MIoTErrorCode.CODE_INTERNAL_ERROR.value,
+                }
+            )
 
     @staticmethod
     def _fill_cloud_error(params: list, cloud_idx: list[int], results: list) -> None:
@@ -478,7 +551,13 @@ class MIoTClient:
                 cloud_idx.append(i)
                 continue
             # fast error (gateway-level rejection, code != timeout) → cloud, no
-            # cooldown (request clearly didn't execute on the device)
+            # cooldown. 读是**幂等**的,所以这里不必像 set/action 那样区分
+            # "结果未知"(-10041 结构不认识 / -10040 非合法 JSON):重读一次无副作用,
+            # 拿到确定值比返回未知更有用。
+            # 注意 -10004 **不**属于"结果未知":本 PR 已把它收窄为"本地与云端都没给出
+            # 这一条的结果"(_backfill_cloud_results 给回填不到的槽位贴的标签),本地
+            # 路径根本产不出它。别把它加进 _LOCAL_AMBIGUOUS_CODES —— 那会让"云端没
+            # 回填"被误判成"可能已执行"而不再重试。见 error.py 的枚举注释。
             if code not in _LOCAL_OK_CODES:
                 _LOGGER.info("local get_prop error did=%s code=%s → cloud", p.did, code)
                 cloud_idx.append(i)
@@ -503,26 +582,22 @@ class MIoTClient:
                 )
                 self._fill_cloud_error(params, cloud_idx, results)
                 return results
-            for j, i in enumerate(cloud_idx):
-                results[i] = (
-                    cloud_res[j]
-                    if j < len(cloud_res)
-                    else {
-                        "did": params[i].did,
-                        "siid": params[i].siid,
-                        "piid": params[i].piid,
-                        "code": MIoTErrorCode.CODE_INTERNAL_ERROR.value,
-                    }
-                )
+            self._backfill_cloud_results(params, cloud_idx, cloud_res, results)
         return results
 
     async def action_async(self, param: MIoTActionParam) -> dict:
         """Call a device action. Locally-controllable + not in cooldown → local.
-        On local **timeout** the action returns an error and the did is cooled
-        down (no cloud retry — the action may have executed, avoid double-run);
-        on any **other** local failure (exception / non-timeout error code) it
-        retries on cloud (it clearly did not run), without cooldown. Not
-        locally-controllable or in cooldown → cloud."""
+
+        Local failures follow the same idempotency split as ``set_props_async``:
+        a **timeout** (``-10006``) or an **unusable gateway reply** (``-10041``
+        unrecognised shape / ``-10040`` not valid JSON) both mean the action may
+        already have run, so neither retries on cloud — only the timeout arms the
+        cooldown. An exception, or a reply carrying no code at all, means it
+        clearly did not run and retries on cloud. Not locally-controllable or in
+        cooldown → cloud.
+
+        Actions are the least forgiving case for a double-send: accumulating ones
+        ("curtain +10%", "volume +1") visibly move twice."""
         ch = self._central_hub
         if (
             ch and ch.enabled and ch.can_control(param.did)
@@ -550,6 +625,17 @@ class MIoTClient:
                     # timeout — may have run → no cloud retry, cool down
                     _LOGGER.info("local action timeout did=%s (no cloud fallback)", param.did)
                     ch.note_local_failure(param.did)
+                    return {
+                        "did": param.did, "siid": param.siid, "aiid": param.aiid,
+                        "code": code,
+                    }
+                if code in _LOCAL_AMBIGUOUS_CODES:
+                    # 网关已回包但结构不认识 → 动作可能已执行 → 绝不云端重发,
+                    # 否则累加型动作(窗帘 +10% / 音量 +1)会走两步。不冷却。
+                    _LOGGER.warning(
+                        "local action ambiguous did=%s code=%s (no cloud fallback)",
+                        param.did, code,
+                    )
                     return {
                         "did": param.did, "siid": param.siid, "aiid": param.aiid,
                         "code": code,

@@ -56,3 +56,21 @@ def test_ipv6_unsupported_but_graceful():
     assert parse(["[::1]:8883"]) == []     # bracketed → bad port token → skip
     # A valid IPv4 alongside an IPv6 entry still yields the IPv4 one.
     assert parse(["::1", "192.168.1.9"]) == [("192.168.1.9", 8883)]
+
+
+def test_port_out_of_range_is_skipped():
+    """端口越界与非整数端口同样处理（skip + warning），与 CLI 侧口径一致。
+
+    CLI 的 _validate_gateway 只拦 `config set` 写入的值；手工编辑 config.json
+    绕过 CLI 时，只有这里能挡住 `:0` / `:99999`，否则会在建连接时抛一个跟配置
+    错误毫无关系的底层报错。
+    """
+    assert parse(["10.0.0.1:0"]) == []
+    assert parse(["10.0.0.1:65536"]) == []
+    assert parse(["10.0.0.1:99999"]) == []
+    assert parse(["10.0.0.1:-1"]) == []
+    # 边界值有效
+    assert parse(["10.0.0.1:1"]) == [("10.0.0.1", 1)]
+    assert parse(["10.0.0.1:65535"]) == [("10.0.0.1", 65535)]
+    # 坏项被跳过不影响同批好项
+    assert parse(["10.0.0.1:0", "10.0.0.2:8883"]) == [("10.0.0.2", 8883)]

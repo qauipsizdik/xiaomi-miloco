@@ -13,6 +13,7 @@ and key/cert removal keeping the CA.
 from __future__ import annotations
 
 import hashlib
+import os
 import tempfile
 from datetime import datetime, timedelta, timezone
 
@@ -144,3 +145,17 @@ async def test_remove_user_key_cert_keeps_ca():
     assert await c.load_user_cert_async() is None
     # CA still present / valid.
     assert await c.verify_ca_cert_async() is True
+
+
+@pytest.mark.asyncio
+async def test_user_key_is_not_world_readable(tmp_path):
+    """私钥必须 0600:它是本客户端连用户家网关的 mTLS 凭证,同机任何用户读到
+    就能冒充这台 miloco 实例下发设备控制指令。MIoTStorage 用裸 open 写文件,
+    默认 umask 022 下会落成 0644,所以必须显式收紧。"""
+    storage = MIoTStorage(str(tmp_path), loop=None)
+    cert = MIoTCert(storage, uid="u1", cloud_server="cn", loop=None)
+
+    assert await cert.update_user_key_async("-----BEGIN PRIVATE KEY-----\nx\n") is True
+
+    mode = os.stat(cert.key_file).st_mode & 0o777
+    assert mode == 0o600, f"私钥权限应为 0o600, 实际 {oct(mode)}"
